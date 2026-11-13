@@ -1,0 +1,17 @@
+services:
+  sakorl-notification-bot:
+    build: .
+    container_name: sakorl_notification_bot
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      # Control API: open http://localhost:8080/ to start or stop the bot
+      - "8080:8080"
+    volumes:
+      - ./data:/app/data
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
