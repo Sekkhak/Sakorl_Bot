@@ -46,19 +46,82 @@ class SubscriptionStore:
 
     The store is guarded by a lock because the HTTP control API reads counters
     from its own thread while the Telegram handlers mutate subscriptions on the
-    event loop.
+    event loop. Supports dual persistence to local JSON and MongoDB.
     """
 
-    def __init__(self, persistence_file: str = "data/subscriptions.json"):
+    def __init__(
+        self,
+        persistence_file: str = "data/subscriptions.json",
+        mongodb_uri: Optional[str] = None,
+        db_name: str = "sakorl",
+        collection_name: str = "subscribers",
+    ):
         self.persistence_file = persistence_file
+        self.db_name = db_name
+        self.collection_name = collection_name
         self._subscribers: Dict[int, Subscriber] = {}
         self._lock = threading.RLock()
+        self._mongo_client = None
+        self._mongo_col = None
+
+        uri = mongodb_uri
+        if uri is None and "PYTEST_CURRENT_TEST" not in os.environ:
+            uri = os.getenv("MONGODB_URI", "").strip() or None
+
+        if uri:
+            self._init_mongo(uri, self.db_name, self.collection_name)
+
         self._load()
+
+    def _init_mongo(self, uri: str, db_name: str, collection_name: str) -> None:
+        try:
+            from pymongo import MongoClient
+            client = MongoClient(
+                uri,
+                serverSelectionTimeoutMS=5000,
+                connectTimeoutMS=5000,
+                socketTimeoutMS=5000,
+            )
+            client.admin.command("ping")
+            self._mongo_client = client
+            self._mongo_col = client[db_name][collection_name]
+            logger.info("Connected to MongoDB collection '%s.%s'", db_name, collection_name)
+        except Exception as e:
+            logger.warning("Could not connect to MongoDB (%s); continuing with local file persistence", e)
+            self._mongo_client = None
+            self._mongo_col = None
 
     # ------------------------------------------------------------------
     # Persistence
     # ------------------------------------------------------------------
     def _load(self) -> None:
+        """Load saved subscriptions from MongoDB if available, otherwise from disk."""
+        if self._mongo_col is not None:
+            try:
+                count = 0
+                for doc in self._mongo_col.find({}):
+                    uid = doc.get("user_id") or doc.get("_id")
+                    if uid is None:
+                        continue
+                    clean_doc = {k: v for k, v in doc.items() if k != "_id"}
+                    clean_doc["user_id"] = int(uid)
+                    try:
+                        self._subscribers[int(uid)] = Subscriber(**clean_doc)
+                        count += 1
+                    except Exception as e:
+                        logger.warning("Failed to deserialize subscriber %s from MongoDB: %s", uid, e)
+                logger.info(
+                    "Loaded %d subscriber(s) from MongoDB (%s.%s)",
+                    count, self.db_name, self.collection_name
+                )
+                self._save_to_file()
+                return
+            except Exception as e:
+                logger.error("Failed to load subscriptions from MongoDB: %s. Falling back to local file", e)
+
+        self._load_from_file()
+
+    def _load_from_file(self) -> None:
         """Load saved subscriptions from disk if the file exists."""
         if not os.path.exists(self.persistence_file):
             return
@@ -77,7 +140,7 @@ class SubscriptionStore:
         except Exception as e:
             logger.error("Failed to load subscriptions file %s: %s", self.persistence_file, e)
 
-    def _save(self) -> None:
+    def _save_to_file(self) -> None:
         """Save the current subscription state to disk atomically."""
         try:
             directory = os.path.dirname(self.persistence_file)
@@ -90,6 +153,32 @@ class SubscriptionStore:
             os.replace(temp_file, self.persistence_file)
         except Exception as e:
             logger.error("Failed to persist subscriptions to disk: %s", e)
+
+    def _save_to_mongo(self, subscriber: Optional[Subscriber] = None) -> None:
+        """Persist subscription changes to MongoDB."""
+        if self._mongo_col is None:
+            return
+        try:
+            if subscriber is not None:
+                doc = subscriber.model_dump()
+                doc["_id"] = subscriber.user_id
+                self._mongo_col.replace_one({"_id": subscriber.user_id}, doc, upsert=True)
+            else:
+                from pymongo import ReplaceOne
+                ops = []
+                for sub in self._subscribers.values():
+                    d = sub.model_dump()
+                    d["_id"] = sub.user_id
+                    ops.append(ReplaceOne({"_id": sub.user_id}, d, upsert=True))
+                if ops:
+                    self._mongo_col.bulk_write(ops, ordered=False)
+        except Exception as e:
+            logger.error("Failed to persist subscription(s) to MongoDB: %s", e)
+
+    def _save(self, subscriber: Optional[Subscriber] = None) -> None:
+        """Save subscription state to disk and MongoDB."""
+        self._save_to_file()
+        self._save_to_mongo(subscriber)
 
     # ------------------------------------------------------------------
     # Subscriber records
@@ -126,7 +215,7 @@ class SubscriptionStore:
                 # Contacting the bot again proves the chat is open.
                 subscriber.blocked = False
             subscriber.updated_at = time.time()
-            self._save()
+            self._save(subscriber)
             return subscriber
 
     # ------------------------------------------------------------------
@@ -140,7 +229,7 @@ class SubscriptionStore:
                 return False
             subscriber.topics.append(thread_id)
             subscriber.updated_at = time.time()
-            self._save()
+            self._save(subscriber)
             return True
 
     def unsubscribe(self, user_id: int, thread_id: int) -> bool:
@@ -151,7 +240,7 @@ class SubscriptionStore:
                 return False
             subscriber.topics.remove(thread_id)
             subscriber.updated_at = time.time()
-            self._save()
+            self._save(subscriber)
             return True
 
     def toggle(self, user_id: int, thread_id: int) -> bool:
@@ -167,7 +256,7 @@ class SubscriptionStore:
                 subscriber.topics.append(thread_id)
                 now_subscribed = True
             subscriber.updated_at = time.time()
-            self._save()
+            self._save(subscriber)
             return now_subscribed
 
     def set_topics(self, user_id: int, thread_ids: Iterable[int]) -> List[int]:
@@ -178,7 +267,7 @@ class SubscriptionStore:
                 return []
             subscriber.topics = list(dict.fromkeys(int(tid) for tid in thread_ids))
             subscriber.updated_at = time.time()
-            self._save()
+            self._save(subscriber)
             return list(subscriber.topics)
 
     def get_topics(self, user_id: int) -> List[int]:
@@ -211,7 +300,7 @@ class SubscriptionStore:
                 return
             subscriber.blocked = blocked
             subscriber.updated_at = time.time()
-            self._save()
+            self._save(subscriber)
 
     def bump_delivered(self, user_ids: Iterable[int]) -> None:
         """Increment delivery counters once per broadcast instead of per message."""

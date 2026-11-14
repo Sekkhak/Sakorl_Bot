@@ -152,3 +152,34 @@ def test_missing_persistence_file_starts_empty(tmp_path):
     # Writing creates the directory tree on demand.
     store.upsert_user(111, "sokha", "Sokha")
     assert os.path.exists(os.path.join(str(tmp_path), "nested", "none.json"))
+
+
+def test_mongo_integration_load_and_save(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock
+
+    mock_col = MagicMock()
+    # Simulate existing documents in MongoDB
+    mock_col.find.return_value = [
+        {"_id": 999, "user_id": 999, "username": "mongo_user", "first_name": "Mongo", "topics": [12], "blocked": False, "delivered_count": 5}
+    ]
+
+    mock_client = MagicMock()
+    mock_client.__getitem__.return_value.__getitem__.return_value = mock_col
+
+    monkeypatch.setattr("pymongo.MongoClient", lambda *a, **kw: mock_client)
+
+    path = os.path.join(str(tmp_path), "sub_mongo.json")
+    store = SubscriptionStore(persistence_file=path, mongodb_uri="mongodb://fake:27017")
+
+    # Should have loaded from mock MongoDB
+    assert store.get(999) is not None
+    assert store.get(999).username == "mongo_user"
+    assert store.get_topics(999) == [12]
+
+    # Now upsert a new user and ensure it called replace_one on mongo collection
+    store.upsert_user(888, "new_mongo_user", "NewUser")
+    assert mock_col.replace_one.called
+    upsert_call_args = mock_col.replace_one.call_args[0]
+    assert upsert_call_args[0] == {"_id": 888}
+    assert upsert_call_args[1]["user_id"] == 888
+

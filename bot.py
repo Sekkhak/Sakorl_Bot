@@ -158,7 +158,11 @@ def install_signal_handlers(controller: BotController) -> None:
 
 async def run_bot(config: BotConfig) -> None:
     """Wire everything together and run until shutdown is requested."""
-    store = SubscriptionStore(persistence_file=config.persistence_file)
+    store = SubscriptionStore(
+        persistence_file=config.persistence_file,
+        mongodb_uri=config.mongodb_uri,
+        db_name=config.mongodb_db_name,
+    )
     application = create_bot_application(config)
     controller = BotController(application, config, store)
     collector = MediaGroupCollector(

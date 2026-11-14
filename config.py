@@ -36,10 +36,12 @@ class BotConfig(BaseModel):
     auto_sleep_minutes: int = 0
     drop_pending_updates: bool = False
 
-    # Presentation
+    # Presentation & Persistence
     community_name: str = "our community"
     welcome_extra: str = ""
     persistence_file: str = "data/subscriptions.json"
+    mongodb_uri: Optional[str] = None
+    mongodb_db_name: str = "sakorl"
 
     def is_admin(self, user_id: int) -> bool:
         """Check if a given user ID is in the admin whitelist."""
@@ -160,4 +162,6 @@ def load_config() -> BotConfig:
         community_name=os.getenv("COMMUNITY_NAME", "our community").strip() or "our community",
         welcome_extra=os.getenv("WELCOME_EXTRA", ""),
         persistence_file=os.getenv("PERSISTENCE_FILE", "data/subscriptions.json").strip(),
+        mongodb_uri=os.getenv("MONGODB_URI", "").strip() or None,
+        mongodb_db_name=os.getenv("MONGODB_DB_NAME", "sakorl").strip() or "sakorl",
     )
